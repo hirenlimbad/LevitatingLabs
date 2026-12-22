@@ -1,0 +1,385 @@
+---
+author: Levitating Labs
+pubDatetime: 2026-12-22T11:00:00Z
+timezone: "Asia/Kolkata"
+title: "AuraSense: Physics-Coupled Machine Learning for Time-Evolving Fragrance Simulation"
+featured: true
+draft: false
+tags:
+  - Olfaction
+  - MolecularML
+  - GraphNeuralNetworks
+  - ConformalPrediction
+  - Cheminformatics
+  - PhysicsInformedML
+description: "A sequentially trained, three-stage physics-coupled ML pipeline that takes any multi-ingredient formulation (SMILES + ratios) and predicts how its scent evolves over time t, with per-stage data provenance, calibration math, verified benchmarks, and interactive Studio UI."
+ogImage: "@/assets/images/aurasense/aurasense-architecture.png"
+---
+
+import ImageCarousel from "@/components/ImageCarousel.astro";
+import studioScent1 from "@/assets/images/aurasense/aurasense-studio-ui.png";
+import studioScent2 from "@/assets/images/aurasense/aurasense-studio-scent2.png";
+import studioScent3 from "@/assets/images/aurasense/aurasense-studio-scent3.png";
+
+## 1. Introduction
+
+Most computational olfaction models treat smell as a static single-molecule classification task: take one molecular structure ([`SMILES`](https://en.wikipedia.org/wiki/Simplified_molecular-input_line-entry_system)), output a fixed list of odor words (*citrus*, *floral*, *woody*), and stop. That framing breaks down for real perfumery for four reasons:
+
+1. **Formulations evolve over time:** Volatile top notes evaporate in minutes while heavy base notes persist for days. A static label cannot describe how a scent shifts from opening to heart to drydown.
+2. **Molecules interact in mixtures:** Solvents like ethanol push hydrophobic terpenes into the air $4\text{--}6\times$ faster, whereas heavy fixatives trap lighter notes and slow their escape.
+3. **Environment and thresholds govern perception:** Substrate (paper blotter, human skin, or glass), dermal absorption, temperature changes $T(t)$, and human odor detection thresholds determine *which* vapors are actually smelled, and keep odorless carriers silent.
+4. **Human smell vocabulary is subjective:** Different people describe the same percept with different words (*lemon*, *citrus*, *zesty*), which calls for calibrated confidence sets rather than a single brittle label.
+
+**How AuraSense solves this:** You can pass in any arbitrary multi-ingredient formulation (a list of `SMILES` strings with weight or mole ratios), pick a substrate (`blotter`, `skin`, or `glass`) and a constant or time-varying temperature profile $T(t)$, and query the predicted smell at any time $t$ across the fragrance lifecycle.
+
+No single end-to-end neural network can reliably learn quantum reactivity, phase-change evaporation, receptor competition, and human semantic naming all at once from sparse perfumery data. We therefore split the problem into a **three-stage causal pipeline**. Each stage solves one well-defined subproblem, is trained and calibrated on its own splits, and is evaluated strictly from ML predictions without empirical lookup tables.
+
+> [!IMPORTANT] Scope & Honest Limitations (Read First)
+> - **No in-house wet-lab tests yet:** Every benchmark in this article is retrospective—built from publicly available scientific datasets (`PCQM4Mv2`, `OPERA`, `Pyrfume`, `PubChem`), peer-reviewed research papers, one classical perfumery reference book (**Arctander, 1960/1969**), and community formulas scraped from **Olfactorian**. We have not yet run in-house [GC–MS](https://en.wikipedia.org/wiki/Gas_chromatography%E2%80%93mass_spectrometry) headspace measurements or blinded human sniffing panels.
+> - **Broad families work well; fine specialist notes remain hard:** AuraSense hits **`91.4%`** broad Top/Heart/Base family accuracy, but exact simultaneous all-three **specialist sub-note** accuracy is still **`20.0%`** (e.g., getting *Citrus → Floral → Woody* right is much easier than nailing *Blood Orange → Muguet → Atlas Cedar* all at once).
+> - **Closed perfumery odor vocabulary (unseen odor classes):** While evaporation and detectability generalize across organic molecules (`MW <= 450`), the scent decoder can only name smells present in its perfumery/flavor training corpora. Non-perfumery odors outside that vocabulary—such as industrial LPG thiols—will evaporate accurately but get mapped to the closest perfumery note in the training set (see Scent 3 in Section 7).
+
+---
+
+## 2. Summary
+
+Here is what each stage takes in, does, and outputs:
+
+1. **Stage 1 — Molecular Properties & Physical Transport**
+   - **Input:** Each ingredient's `SMILES`, formulation ratios, substrate (`blotter`, `skin`, `glass`), and temperature schedule $T(t)$.
+   - **What it does:** Two parallel ML ensembles predict each molecule's electronic reactivity (whether it oxidizes in air) and thermodynamic volatility (boiling point, melting point, vapor pressure, and skin/paper stickiness). An analytical physics bridge ([UNIFAC](https://en.wikipedia.org/wiki/UNIFAC) + a C-accelerated evaporation [ODE](https://en.wikipedia.org/wiki/Ordinary_differential_equation)) then simulates how fast each ingredient evaporates, absorbs into skin, or oxidizes over time.
+   - **Output:** A 9-number physical state vector $b_i(t)$ for every ingredient at every time $t$, including how much vapor reaches the nasal mucus ($\log_{10} C_{\text{mucus}, i}(t)$).
+2. **Stage 2 — Human Smell**
+   - **Input:** Each ingredient's molecular structure (`SMILES` + molecular graph) and its time-varying physical state $b_i(t)$.
+   - **What it does:** A neural network encodes molecular shape, adjusts it for live concentration and oxidation level, and blends co-evaporating ingredients through competitive receptor pooling so strong vapors dominate weak ones.
+   - **Output:** A 64-dimensional biological scent fingerprint $z(t) \in \mathbb{S}^{63}$ representing the whole mixture at time $t$.
+3. **Stage 3 — Human Perception, Thresholds & Confidence Sets**
+   - **Input:** The 64-D biological fingerprint $z(t)$, mucosal concentrations $\log_{10} C_{\text{mucus}, i}(t)$, and ingredient `SMILES`.
+   - **What it does:** Predicts each molecule's human detection threshold to mute odorless or faded chemicals, applies human mixture masking, decodes perfume descriptors across coarse and fine vocabularies, and applies [split conformal](https://en.wikipedia.org/wiki/Conformal_prediction) calibration.
+   - **Output:** Calibrated **90% confidence note sets**, Top-1 scent picks, perceived intensity (`0–100%`), active chemical drivers, and a consolidated **Top → Heart → Base** timeline.
+
+> [!NOTE] Headline Verification & Open Limits
+> In strict pure-ML mode, AuraSense reaches <mark>[Spearman](https://en.wikipedia.org/wiki/Spearman%27s_rank_correlation_coefficient) $\rho = 0.976$ ($1.38\times$ median error)</mark> on 61 ASTM D3539 solvents, <mark>$0.941$ 5-fold scaffold-CV [ROC-AUC](https://en.wikipedia.org/wiki/Receiver_operating_characteristic)</mark> on `1,899` odor/odorless molecules (`99.1%` odorless specificity on 234 Stage 1/2-unseen Mayhew trajectories), **$91.4\%$** broad Top/Heart/Base accuracy, and **281/281 (100%) crash-free** runs on scraped perfumer formulas (**$87.7\%$** Top-1 / **$96.2\%$** Broad on named accords). Open limits remain: exact simultaneous all-three specialist sub-notes (`20.0%`), predicting individual genetic smell-blindness ([specific anosmia](https://en.wikipedia.org/wiki/Anosmia)) on unseen molecules (`97.7%` false positives), and **no in-house wet-lab [GC–MS](https://en.wikipedia.org/wiki/Gas_chromatography%E2%80%93mass_spectrometry) or human sniffing trials yet**.
+
+![AuraSense Mind Map](@/assets/images/aurasense/aurasense-roadmap-mindmap.png)
+*Figure 1: AuraSense Mind Map — each stage's dataset, model, calibration, and verified benchmarks from Stage 1 to Stage 3.*
+
+---
+
+## 3. Data and Preprocessing
+
+Every stage uses strictly separated datasets with canonical [RDKit](https://www.rdkit.org/docs/index.html) `SMILES` deduplication, explicit removal of held-out benchmark molecules, and **[Bemis-Murcko scaffold](https://pubs.acs.org/doi/10.1021/jm9602928)** or **stimulus-disjoint** splits (ringless molecules are grouped by molecular formula, e.g. `C10H18O`, so linear terpenes and esters do not collapse into one cluster).
+
+### Stage 1A — Oxidation
+- **Dataset:** **PCQM4Mv2** 3D geometries (`297,159` valid molecules after removing `2,833` failed or odd-electron open-shell molecules).
+- **Preprocessing:** Coordinates converted from Ångström to Bohr; single-point **[GFN2-xTB](https://xtb-docs.readthedocs.io/en/latest/gfn2.html)** (`tblite`) extracts baseline `xTB HOMO`, `xTB LUMO`, `xTB gap`, and [dipole](https://en.wikipedia.org/wiki/Electric_dipole_moment) $\mu$. The target is the residual $\Delta = E_{\text{DFT gap}} - E_{\text{xTB gap}}$ (building on the $\Delta$-learning pipeline from our [earlier DFT uncertainty article](/LevitatingLabs/article/evidential-uncertainty-dft)).
+- **Split:** Property-cluster split (`236,634` train / `28,360` calibration / `32,165` held-out test).
+
+### Stage 1B — Evaporation
+- **Datasets:**
+  - Volatile organic escape table filtered to `MW <= 450` (`10,895` raw rows: `7,795` normal boiling points `bp_celsius`, `6,618` vapor pressures `log_vp_mmHg`, `268` Abraham $A/B$ hydrogen-bond acidity/basicity values, and `270` $\log K_{OA}$ air–octanol partitioning values).
+  - Neutral melting points from **OPERA** (`MP_QR.sdf` + `MP_2.9_update.csv`, `20,639` single-component organic records within `-150..400 °C`, salts removed).
+  - `81` curated experimental musk and crystalline solid VP/MP records (`65` VP, `71` MP) from **Balk & Ford (1999)**, **Hoskovec et al. (2005)**, **Almeida et al. (2021)**, and **PubChem**.
+- **Hygiene & Leakage Prevention:**
+  - `16` corrupted salt/SMILES rows (such as ionic salts overwriting neutral carboxylic acids, or `Undecene` wrongly mapped to `n-pentane`) were sanitized against neutral OPERA and OECD records.
+  - All `238` held-out unseen benchmark molecules (Mayhew 2022 + unseen literature test molecules) were cross-checked by canonical SMILES; overlapping candidates (`Maltol`, `Sotolon`) were excluded before training.
+  - Carbon-free inorganic fluids (`C = 0`, specifically `Water`) are guarded outside the organic [QSPR](https://en.wikipedia.org/wiki/Quantitative_structure%E2%80%93activity_relationship) domain.
+- **Features & Split:** `217` RDKit continuous physicochemical descriptors; **5-fold Bemis-Murcko `GroupKFold`**.
+
+### Stage 2 — Human Smell
+Three complementary datasets are curated via **[Pyrfume](https://pyrfume.org/)** using frozen Stage 1 outputs to attach each molecule's `9-D` state vector $b_i(t)$:
+- **Task A (Human Receptor Bioassays):** **Mainland et al. (2015)** (`mainland_2015`) human olfactory receptor activation screens (`1,904` instances across human ORs, `~2.3%` positive sparsity); scaffold-disjoint train/val split.
+- **Task B (Multi-Label Semantics):** Union of **GoodScents** and **Leffingwell** (`3,927` unique molecules: `3,343` train / `584` val across `118` descriptors). `100%` of Top-600 Leffingwell benchmark molecules and `100%` of **Keller & Vosshall (2016) / DREAM (Keller et al., 2017)** molecules are stripped by 2D non-isomeric canonical SMILES before splitting (`85/15` scaffold-disjoint).
+- **Task C (Mixture Contrastive Alignment):** `4,055` similarity pairs (`3,184` train / `676` val / `195` Ravia holdout) combining **Snitz et al. (2013)** (`360` pairs, stimulus-disjoint split), **Ravia et al. (2020)** (`195` pairs, held out by default plus 5-fold stimulus-disjoint CV tags), and `3,500` single-molecule semantic cosine pairs sampled strictly within Task B's train (`3,000`) and val (`500`) partitions.
+- **Input Representations:** `729-D` tabular vector (`217` signed-$\log(1+|x|)$ RDKit descriptors + `512-bit` [Morgan ECFP4](https://www.rdkit.org/docs/GettingStartedInPython.html#morgan-fingerprints-circular-fingerprints)) paired with a molecular graph (`45-D` atom features: element, degree, charge, hybridization, H-count, aromaticity, ring, chirality, mass, valence; `12-D` bond features: type, conjugation, ring, stereochemistry).
+
+### Stage 3 — Thresholds
+- **Odor Detection Threshold (ODT) QSAR:**
+  - *Stage A (Odor vs. Odorless Classifier):* `1,899` deduplicated molecules (`1,592` odor / `307` odorless) merging **Mayhew et al. (2022)** (`1,924` rows) and **Abraham et al. (2012)** (`268` odorants), represented as a `480-D` vector (`16` RDKit physicochemical descriptors + `4` Stage 1 properties + `14` olfactory [SMARTS](https://en.wikipedia.org/wiki/SMILES_arbitrary_target_specification) groups + `256-bit` Morgan ECFP4 + `23` transport/polarity/ring ratios + `167-bit` [MACCS keys](https://www.rdkit.org/docs/GettingStartedInPython.html#maccs-keys)).
+  - *Stage B (Continuous Potency Regressor):* `292` threshold compounds combining `268` **Abraham et al. (2012)** records with `24` peer-reviewed high-MW (`200–300+ g/mol`) musks and sesquiterpenes from **Devos et al. (1990)**, **van Gemert (2011)**, **Ohloff (1994)**, and **Leffingwell**, mapped onto Abraham's scale. It takes the `480-D` vector plus Stage A's `[p_odor, logit(p_odor)]` (`482-D` total). Both stages use 5-fold Bemis-Murcko scaffold CV.
+- **Mixture Psychophysics:** `106` **Snitz et al. (2013)** + `28` **Ravia et al. (2020)** multi-component human blend stimuli, evaluated under 5-fold stimulus-disjoint CV.
+- **Multi-Scale Semantic Classifier (`ensemble_v6`):** `6,107` unique molecules (`5,191` train / `916` scaffold-disjoint val) merging the Stage 2 corpus, Leffingwell, GoodScents, IFRA, and **Arctander (1960)** (`2,580` perfumer-labeled records). Its `785-D` fused input (`64-D` whitened Stage 2 manifold + `290-D` base RDKit/SMARTS/ECFP4 + `431-D` MACCS, Radius-3 Morgan, and perfumery ring/motif descriptors) predicts **16 coarse families**, **2 malodor off-notes**, **129 fine descriptors**, and **60 specialist sub-notes**.
+
+---
+
+## 4. Model Training
+
+AuraSense is **trained sequentially, stage by stage**, freezing each stage's weights before training the next instead of optimizing everything end-to-end.
+
+Freezing prevents a downstream scent classifier from quietly distorting boiling points or vapor pressures to fit noisy human labels. It also keeps debugging straightforward: when a prediction is off, we can immediately tell whether the error came from evaporation physics (Stage 1) or perceptual decoding (Stage 2/3).
+
+---
+
+### Step 1 — Predict Single-Molecule Physics
+
+![Stage 1: Quantum & Thermodynamic ML + Physics Transport Bridge](@/assets/images/aurasense/arch-stage1-physics.png)
+*Figure 2: Stage 1 trains two parallel property predictors directly from SMILES, feeding the analytical UNIFAC and multi-substrate evaporation ODE bridge.*
+
+#### Stage 1A — Air Oxidation (Quantum ML)
+
+**Why quantum features:** No large public dataset lists 24-hour air-oxidation rates for perfume molecules. Instead, we predict `E_HOMO`, the [HOMO–LUMO gap](https://en.wikipedia.org/wiki/HOMO_and_LUMO) ($\Delta E_{\text{DFT}}$), and dipole moment ($\mu$). A physics-informed first-order kinetic heuristic (`ChemicalSurvivalEngine`, $M_{\text{ox}}(t) = 1 - e^{-k_{\text{deg}} t}$) combines an Arrhenius-style electronic factor from $E_{\text{HOMO}}$ and $\Delta E_{\text{DFT}}$ with SMARTS liability counts (allylic/bis-allylic C–H, aldehydes, conjugated dienes, phenols, esters/lactones) to estimate aging over time, while $\mu$ feeds Stage 2 as 3D charge polarity. *(Note: these kinetic rate constants are physics-informed heuristics and have not yet been fitted against experimental terpene autoxidation time-series.)*
+
+**How it is trained ($\Delta$-learning):** We run a fast baseline calculation (**GFN2-xTB**) and train the network to predict only the small correction $\Delta = E_{\text{DFT}} - E_{\text{xTB}}$.
+
+**Ensemble architectures (`4` checkpoints total):**
+- **GF-PaiNN-v2** (`2` seeds: `42`, `777`): An [$\mathrm{SO}(3)$-equivariant](https://en.wikipedia.org/wiki/Equivariant_map) 3D message-passing network (`5.0 Å` cutoff, `50` radial basis functions) that captures fine local bond geometry and torsional strain, though it misses long-range electron delocalization beyond `5.0 Å`.
+- **Q-GraphGPS** (`2` seeds: `42`, `777`): A hybrid 2D+3D graph transformer combining local covalent message passing with 8-head long-range quantum-biased attention to see conjugated effects across the whole molecule, trading away some fine local 3D detail.
+
+Averaging both families balances those blind spots and gives more honest disagreement-based uncertainty on unfamiliar scaffolds.
+
+*Validation:* On `32,165` held-out PCQM4Mv2 test molecules, this upgraded Level-2 super-ensemble achieves **`0.1274 eV` MAE** (improving on the `0.131 eV` 6-model PaiNN ensemble from our [earlier DFT uncertainty article](/LevitatingLabs/article/evidential-uncertainty-dft); <mark>we will publish a dedicated post covering this upgraded `GF-PaiNN-v2 + Q-GraphGPS` model separately</mark>).
+
+#### Stage 1B — Volatility & Partitioning (Tree Ensembles)
+
+**Why static properties + physics:** No large dataset pairs perfume blends with 24-hour evaporation curves. Instead, we predict static boiling point (`BP`), melting point (`MP`), and vapor pressure (`VP`), then feed them into classical physics (UNIFAC + evaporation ODE).
+
+**Why tree ensembles:** On tabular datasets of `5k–20k` molecules, [`HistGradientBoosting`](https://scikit-learn.org/stable/modules/ensemble.html#histogram-based-gradient-boosting) (L1/L2) and [`ExtraTrees`](https://scikit-learn.org/stable/modules/ensemble.html#extremely-randomized-trees) generalize steadily on unseen scaffolds without deep-network extrapolation spikes.
+
+**Two-round chained training (5-fold Bemis-Murcko scaffold CV):**
+1. **Round 1 (`BP` & `MP`):** Predict $\hat{T}_b$ and $\hat{T}_m$ from `217` RDKit descriptors.
+2. **Out-of-fold priors:** Compute a **[Clausius–Clapeyron](https://en.wikipedia.org/wiki/Clausius%E2%80%93Clapeyron_relation)** baseline from $\hat{T}_b$ and a **Yalkowsky** solid penalty from $\hat{T}_m$ ($\Delta \log_{10} P = -0.0099 \cdot \max(0, \hat{T}_m - 25^\circ\text{C})$) using out-of-fold predictions only.
+3. **Round 2 (`VP`):** Append both priors to the `217` descriptors so `log_vp_mmHg` learns only the residual around thermodynamics.
+
+*Validation:* Under 5-fold scaffold CV, `BP` MAE **`17.49 °C`** ($R^2 = 0.865$), `MP` MAE **`32.17 °C`** ($R^2 = 0.783$), `log VP` MAE **`0.683`** ($R^2 = 0.872$). On the smaller partitioning tables (`N = 268–270`, held-out validation split), Abraham `A` reaches MAE **`0.023`** ($R^2 = 0.837$), Abraham `B` MAE **`0.025`** ($R^2 = 0.970$), and $\log K_{OA}$ MAE **`0.381`** ($R^2 = 0.960$).
+
+---
+
+### Step 2 — Simulate the Blend Over Time
+
+Up to now, Stage 1 only predicts how **individual molecules** behave on their own. It does not yet know what happens when several ingredients are mixed together and left on paper or skin for hours. With Stage 1 frozen, we solve that with three classical physics steps (no learned weights):
+
+- **How ingredients affect each other (UNIFAC):** In a blend, molecules don't evaporate independently. UNIFAC computes [activity coefficients](https://en.wikipedia.org/wiki/Activity_coefficient) $\gamma_i(x, T)$ from each molecule's functional groups, so ethanol pushes citrus terpenes out faster ($\gamma_i > 1$) while heavy fixatives trap lighter notes ($\gamma_i < 1$).
+- **How the blend changes over time (C-accelerated ODE):** A compiled C solver (`< 1e-15 mg` diff vs. Python) rolls the mixture forward from `0` to `24 h`, combining evaporation under $T(t)$, substrate physics (paper pores, skin absorption $\text{MW}^{-2.7}$, or glass), and Stage 1A air oxidation $M_{\text{ox}}(t)$.
+- **What actually reaches your nose (partitioning):** Not every vapor in room air dissolves equally into the nasal lining. Using Stage 1B's $A$, $B$, and $\log K_{OA}$, we convert air concentration $C_{\text{air}}(t)$ into **nasal mucus concentration** $C_{\text{mucus}}(t)$.
+
+For each ingredient at timestamp $t$, the bridge outputs a 9-number state vector for Stage 2:
+
+$$b_i(t) = [\underbrace{\log_{10} C_{\text{air}},\; \log_{10} C_{\text{mucus}},\; m_{\text{surf}}}_{\text{live transport}},\; \underbrace{\Delta E_{\text{DFT}},\; E_{\text{HOMO}},\; \mu}_{\text{quantum (Stage 1A)}},\; \underbrace{A+B,\; \log K_{OA},\; M_{\text{ox}}}_{\text{solubility \& aging}}] \in \mathbb{R}^9$$
+
+This $b_i(t)$ vector is passed directly to the later stages (Stages 2 and 3).
+
+---
+
+### Step 3 — Learn the Human Smell Space
+
+![Stage 2: Neural Sensory Manifold Encoder (S^63)](@/assets/images/aurasense/arch-stage2-manifold.png)
+*Figure 3: Stage 2 fuses a 729-D tabular MLP and 4-layer GINEConv GNN, applies biophysical FiLM conditioning and 4-head competitive GPCR pooling, and projects onto the centered unit hypersphere $\mathbb{S}^{63}$.*
+
+With Stage 1 frozen, Stage 2 learns how molecules and co-evaporating mixtures map into a **64-dimensional biological scent fingerprint** living on the unit hypersphere $\mathbb{S}^{63}$.
+
+#### Forward Pass Through the Network
+
+A perfume blend poses two core problems for a standard molecular neural network: the **same molecule smells different** at high concentration vs. trace drydown (or after oxidizing in air), and **ingredients compete with each other** for nasal receptors rather than simply averaging together. Stage 2 addresses both in four sequential layers:
+
+1. **Hybrid Structural Encoding ($h_{\text{struct}} \in \mathbb{R}^{128}$):**
+   A single molecular representation always misses something—fingerprints capture known functional groups cleanly, while graphs capture local connectivity and stereochemical neighborhoods. We therefore encode each ingredient in parallel through a `729-D` tabular MLP (`217` RDKit physicochemical descriptors + `512-bit` Morgan ECFP4) and a 4-layer [`GINEConv`](https://pytorch-geometric.readthedocs.io/en/latest/generated/torch_geometric.nn.conv.GINEConv.html) molecular GNN (`45-D` atom features, `12-D` bond features). A learned sigmoid gate blends both views into a `128-D` structural vector $h_{\text{struct}}$ for each molecule.
+
+2. **Biophysical FiLM Conditioning ($z_i(t) \in \mathbb{R}^{128}$):**
+   To make that structural vector time- and environment-aware, we inject the `9-D` physical state $b_i(t)$ from Step 2 through **[Feature-wise Linear Modulation (FiLM)](https://distill.pub/2018/feature-wise-transformations/)**. Two small projections produce scale ($\gamma$) and shift ($\beta$) vectors from $b_i(t)$ to compute $(1 + \gamma)\cdot h_{\text{struct}} + \beta$. We then add a learned autoxidation offset $W_{\text{ox}} M_{\text{ox}}(t)$ for aged molecules and apply a soft Hill concentration gate so faint vapors smoothly fade out instead of dominating the embedding.
+
+3. **Competitive GPCR Pooling ($z_{\text{formula}}(t) \in \mathbb{R}^{128}$):**
+   Inside the nose, strong or abundant vapors outcompete weaker ones at overlapping [olfactory receptors](https://en.wikipedia.org/wiki/Olfactory_receptor). A **4-head [cross-attention](https://en.wikipedia.org/wiki/Attention_(machine_learning))** layer lets all co-evaporating ingredients attend to one another—modeling both synergy (blends creating a new accord) and masking (one dominant odor hiding another). An occupancy-weighted softmax pool, driven by mucosal concentration $\log_{10} C_{\text{mucus}, i}(t)$ and learned receptor affinity, then aggregates the active ingredients into a single mixture vector $z_{\text{formula}}(t) \in \mathbb{R}^{128}$.
+
+4. **Hyperspherical Bottleneck ($z(t) \in \mathbb{S}^{63}$):**
+   Finally, a projection MLP (`128 → 128 → 64`) compresses the mixture into a compact scent fingerprint. Running centering normalization removes global mean drift (stopping all molecules from drifting to one side of the space), and $L_2$ normalization places the output $z(t)$ onto the unit [hypersphere](https://en.wikipedia.org/wiki/N-sphere) $\mathbb{S}^{63}$. On this sphere, **direction encodes smell quality**, so [cosine similarity](https://en.wikipedia.org/wiki/Cosine_similarity) between two mixtures directly reflects how alike they smell.
+
+#### Stopping Memorization
+Fingerprint bits are easy for neural networks to memorize. During training, we apply **50% stochastic bit-block dropout (`p = 0.50`)** to the entire `512-bit` Morgan fingerprint block. Whenever those bits are masked out, the model has to rely on continuous physicochemical descriptors and the `GINEConv` molecular graph, improving generalization to unseen scaffolds.
+
+#### Training Objective
+Stage 2 is trained jointly across Tasks A, B, and C for **18 epochs** ([`AdamW`](https://pytorch.org/docs/stable/generated/torch.optim.AdamW.html), `lr = 4e-4`, `weight_decay = 5e-3`, early stopping `patience = 8`, batch sizes `24 / 48 / 32`; best checkpoint saved at **Epoch 16**), minimizing four losses together:
+
+1. **Weighted [Focal](https://arxiv.org/abs/1708.02002) Masked BCE** ($\gamma = 2.0$) on a rank-32 bilinear receptor head: handles the severe class imbalance (`~2.3%` positive activations) in human olfactory receptor screens (Task A).
+2. **[Asymmetric Multi-Label Loss](https://arxiv.org/abs/2009.14119)** (Ridnik et al., 2021; $\gamma_{\text{neg}} = 4.0$, $\gamma_{\text{pos}} = 0.0$, $\text{clip} = 0.05$) on a cosine-linear head: down-weights easy absent descriptors so the network focuses on rare positive smell notes (Task B).
+3. **Continuous Mixture Loss** (Smooth L1 + MSE): aligns cosine similarity between predicted blend vectors with real human perceptual similarity scores (Task C).
+4. **[Hyperspherical Uniformity Loss](https://arxiv.org/abs/2005.10242)** (Wang & Isola, 2020; $t = 2.0$): spreads embeddings evenly around $\mathbb{S}^{63}$ so unrelated smells do not collapse into one narrow corner of the sphere.
+
+*Validation (Epoch 16):* Human OR Bioassay AUROC **`0.722`**, Semantic Macro AUROC **`0.764`**, and Snitz unseen-stimulus $r = \mathbf{0.479}$. Downstream, simple linear probes on the frozen whitened 64-D manifold reach **`0.838`** Macro AUROC on **GoodScents/Leffingwell** (`LogisticRegression` probe) and $r = \mathbf{0.566}$ pleasantness on **DREAM** (`RidgeCV` probe). While dedicated static single-molecule GNNs such as Principal Odor Map / OpenPOM report ~`0.88–0.89` AUROC on single-molecule splits, AuraSense evaluates strictly on 2D-canonical scaffold-disjoint holdouts while supporting concentration-dependent, time-varying mixtures.
+
+---
+
+### Step 4 — Filter Thresholds & Name the Scent
+
+![Stage 3: Odor Potency, Mixture Psychophysics & Conformal Readout](@/assets/images/aurasense/arch-stage3-perception.png)
+*Figure 4: Stage 3 freezes the 64-D biological manifold and trains threshold gating, psychophysical mixture blending, multi-scale semantics, and split conformal confidence sets.*
+
+Once Stage 2 is frozen, we never backpropagate into the 64-D biological manifold again. Instead, we train two lightweight, task-specific models on top of it:
+
+#### 1. Odor Detection Threshold (ODT) Model
+Deciding *whether* a molecule has any odor at all (e.g., odorless glycerol or squalane vs. limonene) is a sharper boundary than estimating *how potent* an odorous chemical is (parts-per-billion vs. parts-per-million). Splitting this into two chained stages keeps odorless solvents from distorting potency regression:
+
+- **Stage A (Odor vs. Odorless Classifier):** Trains a 4-model ensemble (`LogisticRegression 0.013 + HGB 0.536 + ExtraTrees 0.020 + RandomForest 0.431`) on `480-D` features under 5-fold Bemis-Murcko scaffold CV, achieving **`0.941` ROC-AUC**, **`85.4%` balanced accuracy**, and **`0.945` F1** (`N = 1,899`).
+- **Stage B (Continuous Potency Regressor):** Feeds the same `480-D` features plus Stage A's `[p_odor, logit(p_odor)]` (`482-D` total) into a 4-model simplex ensemble (`ElasticNetCV 0.033 + HGB 0.467 + ExtraTrees 0.467 + RandomForest 0.033`), achieving 5-fold scaffold CV $R^2 = \mathbf{0.632}$, $r = \mathbf{0.797}$, $\rho = \mathbf{0.767}$, and MAE **`0.741`** (`N = 292`).
+
+End-to-end mucosal gating is audited on **234 Stage 1/2-unseen Mayhew trajectories** and **The Good Scents Company (TGSC) sensory fade times (`t_OAV<1`)**.
+
+#### 2. Multi-Scale Scent Classifier
+To decode the frozen 64-D scent fingerprint into practical perfumery vocabulary, we concatenate the whitened Stage 2 manifold (`64-D`) with `721-D` structural, SMARTS, and fingerprint descriptors (`785-D` total) and train a **3-bagged `LayerNorm + GELU` multi-task MLP** blended with per-label `LogisticRegressionCV`, `HistGradientBoostingClassifier`, and `ExtraTreesClassifier` heads on `5,191` molecules.
+
+Training across multiple semantic resolutions at once lets coarse families regularize rare specialist sub-notes. On `916` unseen-scaffold validation molecules, it achieves **`0.821` coarse AUROC** (`16` families + `2` malodors), **`0.813` fine AUROC** (`129` descriptors), and **`0.791` specialist global AUROC** (`60` sub-notes), powering the end-to-end **Lifecycle (`N = 35`)** and **281 Real-World Perfumer Formula** benchmarks.
+
+---
+
+## 5. Calibration
+
+A trained model is good at ranking inputs, but its raw outputs are often overconfident on unfamiliar molecules, sit in mismatched physical units, or bunch together inside embedding space. **Calibration** is the post-training step that fixes those gaps—turning raw scores into real physical units, honest error bars, and human-aligned perceptual scales.
+
+This is standard practice in scientific ML, not a trick to inflate accuracy: every calibration is fitted strictly on out-of-fold or held-out calibration splits, never on test benchmarks. AuraSense calibrates five concrete outputs:
+
+1. **Quantum error bars (Stage 1A):** Without calibration, raw uncertainty estimates underestimate errors on unfamiliar molecules. We rescale them using held-out validation errors so a 90% interval actually covers the true energy ~90% of the time on new chemistry.
+2. **Evaporation weights & error bars (Stage 1B):** Treating every base tree model equally ignores differences in accuracy, and raw tree variance misses real-world error spikes. Out-of-fold weighting gives stronger models more say, and an error model fitted on real mistakes yields honest boiling-point and vapor-pressure uncertainty.
+3. **Odor silence cutoff & detection thresholds (Stage 3 — Thresholds):** Raw classifier scores don't tell you where "odorless" stops, and literature potency predictions aren't in the same units as our evaporation simulator. Setting a calibrated cutoff (`p >= 0.65`) and linearly mapping thresholds into mucosal concentration units lets us directly test whether a vapor is strong enough to smell.
+4. **Scent map spacing & mixture masking (Stage 3 — Mixtures):** Raw neural embeddings clump into a narrow cone (making unrelated smells look artificially similar), and linear averaging misses how strong vapors overpower weak ones. [ZCA whitening](https://en.wikipedia.org/wiki/Whitening_transformation) spreads the 64-D space evenly, and 7 calibrated psychophysics parameters align mixture blending with human similarity ratings.
+5. **Final scent-note confidence sets (Stage 3 — Note Sets):** Forcing a single top word hides genuine ambiguity when different people would describe the same smell differently. Calibrating a 90% cutoff on held-out examples lets the model return one clear note when confident, and a short set of plausible notes when human observers themselves disagree.
+
+| What We Calibrate | Calibration Method | Exact Formula / Parameters | Fit On (Zero Leakage) | Benchmark Validation & Citation |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Quantum gap error bars** (Stage 1A) | **Mondrian Conformal Intervals** | Per-stratum quantile $\hat{q}$ scaling ensemble uncertainty $\sigma_{\text{total}}$ | `28,360` PCQM4Mv2 val set | **`89.79%`** test / **`90.84%`** unseen-scaffold coverage at `90%` target (Vovk et al., 2005) |
+| **2. Volatility weights & error bars** ($T_b, T_m, \text{VP}$, Stage 1B) | **OOF Simplex Weights + Residual Error Head** | [`L-BFGS-B`](https://en.wikipedia.org/wiki/Limited-memory_BFGS) MAE simplex weights + `HGB(L1)` fit on $\|y - \hat{y}_{\text{OOF}}\|$ | 5-fold scaffold OOF residuals | **4-Paper VP** ($R^2 = 0.887$) & **ASTM D3539** ($1.38\times$ median err) |
+| **3. Odor cutoff & mucosal ODT** (Stage 3 — Thresholds) | **Activity Cutoff + Linear Biophase Mapping** | Cutoff `p >= 0.65`; $\log_{10}\text{ODT}_{\text{mucus}} = -0.6997\,\widehat{\log(\text{ODT}^{-1})} - 3.9647$ | 5-fold scaffold OOF + Devos/van Gemert overlap (`N = 21`) | **Stage 1/2-Unseen Mayhew Trajectory** (`0.958` AUC, `99.1%` TNR) & **TGSC `t_OAV<1`** ($\rho = 0.978$) (Devos, 1990; van Gemert, 2011; Mayhew et al., 2022) |
+| **4. 64-D geometry & mixture masking** (Stage 3 — Mixtures) | **Global ZCA Whitening + 7-Param Psychophysics** | $W_{\text{ZCA}} = U\Lambda^{-1/2}U^\top$ ($\epsilon = 10^{-4}$); `L-BFGS-B` MW-dependent Stevens law (`0.4158`, `0.3486`, $s_{\text{half}} = 1200.0$) + cosine masking (`0.2118`, `0.7756`, `0.2917`, `w_mix = 0.0503`) | `3,343` Stage 2 train mols (ZCA); Snitz + Ravia stimuli | **Snitz 2013** (`r = 0.606` 5-fold CV) & **Ravia 2020** (`r = 0.514` CV, `0.592` fitted) (Kessy et al., 2018; Stevens, 1957; Snitz et al., 2013; Ravia et al., 2020) |
+| **5. Final scent-note confidence sets** (Stage 3 — Note Sets) | **Split Conformal Prediction (`α = 0.10`)** | Standardized margin non-conformity $s = -\frac{\cos(z, c_{\text{tag}}) - \mu_{\text{bg}}}{\sigma_{\text{bg}}}$; finite-sample quantile $\hat{q}_{1-\alpha}$ at $\lceil (n_{\text{cal}}+1)(1-\alpha) \rceil / n_{\text{cal}}$; empirical $p = \frac{1 + \sum \mathbb{1}[s_j \ge s]}{n_{\text{cal}} + 1}$; guard $z_{\text{score}} \ge 0.65$ | Held-out calibration exemplars / `50/50` unique-SMILES split | **Multi-Human Fairness (Keller 2016, 55 observers):** **`91.7%`** personalized coverage (`+2.9%` excess over hypergeometric random baseline) (Vovk et al., 2005; Angelopoulos & Bates, 2021) |
+
+### From Numbers to a Scent Name at Time $t$
+
+Here is how AuraSense turns those calibrated numbers into a concrete scent prediction (for example, *Citrus → Floral → Woody*) at any timestamp $t$:
+
+1. **Threshold Filter:** Before asking *what* a mixture smells like, we check which ingredients are strong enough for a human nose to detect at time $t$. For each ingredient $i$, we divide its live vapor concentration in the nasal mucus by its calibrated human detection threshold, giving its **[Odor Activity Value](https://en.wikipedia.org/wiki/Odor_activity_value)**:
+   $$\text{OAV}_i(t) = 10^{\log_{10} C_{\text{mucus}, i}(t) - \log_{10}\text{ODT}_{\text{mucus}, i}}$$
+   - If $\text{OAV}_i(t) \ge 1$, the vapor sits above the human detection floor and stays active.
+   - If $\text{OAV}_i(t) < 1$ (either because the molecule is an odorless carrier filtered out at `p < 0.65`, or because a fast top note has already evaporated away), that ingredient is muted so it cannot distort the blend.
+   - If *every* ingredient drops below $\text{OAV} < 1$, AuraSense outputs **Odorless / Faded** rather than guessing a scent.
+2. **Perceptual Weighting:** Having $100\times$ more vapor does not make an ingredient smell $100\times$ louder, and molecules that trigger the same nasal receptors compete rather than simply adding together. For all remaining active vapors ($\text{OAV}_i(t) \ge 1$), we compute who dominates the nose in two steps:
+   - **Loudness compression ([Stevens power law](https://en.wikipedia.org/wiki/Stevens%27s_power_law)):** Raw $\text{OAV}_i(t)$ is compressed sub-linearly using our calibrated molecular-weight exponent so perceived strength grows realistically instead of letting one volatile solvent drown everything out.
+   - **Receptor masking (cosine competition):** Ingredients whose 64-D embeddings point in similar directions compete for overlapping receptors, allowing stronger vapors to suppress weaker ones.
+   - Normalizing these masked strengths gives each chemical a **live perceptual share** (e.g., `65% Limonene`, `25% Linalool`, `10% Ambroxan` at `15 min`) and blends their whitened embeddings into one effective mixture vector $z_{\text{eff}}(t)$.
+3. **Scent Decoding:** Next, we translate active chemistry into human perfumery language across both broad and fine resolutions:
+   - **Per-molecule scoring (`ensemble_v6`):** Each active ingredient is scored across `16` coarse families (*Citrus, Floral, Woody...*), `2` malodor off-notes, `129` fine descriptors, and `60` specialist sub-notes (*Lemon / Verbena, Rose, Cedarwood...*).
+   - **Time-varying pooling:** Those word probabilities are pooled using each ingredient's live perceptual share from Step 2. As fast molecules evaporate below $\text{OAV} < 1$, their weight drops to zero automatically: Limonene drives *Citrus* at `15 min`, while Ambroxan takes over as *Amber / Woody* hours later.
+4. **Labeling:** Because two humans smelling the same blend often choose slightly different words, AuraSense produces both a calibrated set of plausible notes and one headline pick:
+   - **90% Confidence Note Set:** We combine the whitened mixture vector $z_{\text{eff}}(t)$ with the pooled semantic scores and compare against each descriptor's calibrated 64-D prototype. Every note clearing the split-conformal 90% cutoff enters the set (e.g., `{Citrus, Fresh, Herbal}`).
+   - **Top-1 Pick:** Within the highest-scoring coarse family, its strongest specialist sub-note is selected as the concise headline label (e.g., *Citrus → Lemon / Verbena*).
+   - **Optional Observer Personalization:** Users can also attach an individual receptor-sensitivity vector ($w_{\text{user}} \in \mathbb{R}^{64}$) calibrated from their own smell ratings (validated across 55 real observers in Keller et al., 2016).
+5. **Top–Heart–Base Grouping:** Rather than leaving the user with dozens of raw timestamps, AuraSense summarizes the full fragrance arc:
+   - **Trajectory sweep:** Steps 1–4 run across a dynamic `0–24 h` time grid (dense in the first hour while top notes shift rapidly, sparser during the slow drydown).
+   - **Phase merging:** Contiguous timestamps sharing the same dominant scent family are consolidated into **Top**, **Heart**, and **Base** windows (with a `Raw Timeline` toggle in the UI whenever you want to inspect every unmerged timestamp).
+
+For a classic three-note blend (such as `Limonene + Linalool + Ambroxan` on skin), Steps 1–5 play out like this:
+
+| Time $t$ | Phase | Active Chemical Driver (OAV $\ge 1$) | Top-1 Pick | 90% Confidence Note Set |
+| :--- | :--- | :--- | :--- | :--- |
+| **`15 min`** | **Top** | Limonene (`~65%` share) | *Citrus → Orange / Mandarin* | `{Citrus, Fresh, Herbal}` |
+| **`2 h`** | **Heart** | Linalool (Limonene fading) | *Floral → Lavender / Muguet* | `{Floral, Fresh, Sweet}` |
+| **`12 h`** | **Base** | Ambroxan (Top & Heart `< 1` OAV) | *Balsamic / Amber → Ambergris* | `{Amber, Woody, Musky}` |
+
+---
+
+## 6. Benchmarks
+
+All metrics below were evaluated in pure-ML mode (zero empirical lookups). Symbols used: **$\rho$** = Spearman rank correlation (ordering), **$r$** = Pearson linear correlation, **$R^2$** = magnitude fidelity, **$t_{50}/t_{90\%}$** = mass half-life / 90% dry-out time, **$t_{\text{OAV}<1}$** = sensory fade time, **$\gamma_i$** = UNIFAC activity coefficient, **TNR** = odorless specificity.
+
+### 6.1 Blotter Evaporation & 9-Decade Flux Scaling (Peer-Reviewed Literature)
+
+![Filter-Paper Evaporation Time and 9-Decade Flux Scaling](@/assets/images/aurasense/evaporation-physics-validation.png)
+*Figure 5: (A) Pure-ML filter-paper $t_{90\%}$ vs. ASTM D3539-87 across 61 real solvents ($\rho = 0.976$, $1.38\times$ median error). (B) Steady-state blotter flux across 9 orders of magnitude vs. Spaska et al. (2024) (shifted $R^2 = 0.998$, slope $1.007$).*
+
+- **ASTM D3539-87 (`N = 61` solvents, `40 s`–`91 h`):** $\rho = \mathbf{0.976}$, $r = \mathbf{0.976}$, shifted $R^2 = \mathbf{0.882}$ (raw $0.860$), **`1.38×`** median fold error (`77.0%` within `2×`, `95.1%` within `5×`). *Overlap note:* 60 of 61 standard solvents appear in public BP/VP training tables (only 1 is strictly unseen), so this test validates the **analytical evaporation physics bridge** driven by Stage 1B rather than unseen-scaffold QSPR generalization.
+- **Spaska et al. (2024, 9 decades):** Blotter shifted $R^2 = \mathbf{0.998}$ (slope **`1.007`**); windless Glass 293 K raw $R^2 = \mathbf{0.986}$ (`MAE = 0.178`). *(The 9 organic liquids use pure-ML Stage 1B predictions; `Water`, being carbon-free `C = 0`, uses its inorganic guardrail constants from Section 3.)*
+
+### 6.2 Mixture Non-Ideality & Human Skin Transport (Peer-Reviewed Literature)
+
+![Quaternary UNIFAC Activity and Human Skin Wind/Dose Scaling](@/assets/images/aurasense/skin-and-mixture-validation.png)
+*Figure 6: (A) Quaternary perfume headspace activity $\gamma_i$ vs. lab GC and textbook UNIFAC (Teixeira et al., 2012, Fig. 2.13). (B) Human skin evaporation of benzyl alcohol across 6 airflow speeds at large and trace doses (Kasting et al., Fig. 5).*
+
+- **Teixeira Fig. 2.13 UNIFAC (`N = 9`):** $r = \mathbf{0.972}$ *(beats textbook UNIFAC `0.958`)*.
+- **Deacon et al. (2024) 24 h In-Vitro Skin Permeation (IVPT, `N = 6`, 5% vehicle):** $r = \mathbf{0.833}$, $\rho = \mathbf{0.696}$ *(beats the paper's dedicated pharmacokinetic [PBPK](https://en.wikipedia.org/wiki/Physiologically_based_pharmacokinetic_modelling)-E model `0.807` / `0.600`)*.
+- **Saiyasombati & Kasting (2003) 12-Comp Skin Mix:** Musk fixative slowing direction **`9/11` (82%)**, residual skin-evaporation MAE `0.161` ($r = 0.681$, $\rho = 0.727$, $R^2 = -0.009$).
+- **Kasting Wind & Dose (Fig. 5):** Large-dose $R^2 = \mathbf{+0.842}$, trace-dose $R^2 = +0.111$, dose ordering **`6/6` (100%)**, wind monotonicity $\rho = \mathbf{1.000}$. *(At trace doses of `0.9 µg/cm²` and low airflow, our simplified $\text{MW}^{-2.7}$ dermal sink absorbs slightly too aggressively compared to a full multi-layer stratum corneum diffusion model, lowering trace-dose $R^2$ even though dose ordering and wind scaling remain exact.)*
+
+### 6.3 End-to-End Lifecycle, Odor Screening & Real-World Formulas
+
+![End-to-End Scorecard and Real-World Pyramid Separation](@/assets/images/aurasense/lifecycle-and-pyramid-scorecard.png)
+*Figure 7: (A) End-to-end and out-of-distribution accuracy scorecard. (B) Simulated median blotter and skin half-lives across 423 real-world aroma chemicals grouped by perfumer pyramid consensus.*
+
+Across synthetic lifecycle tests, public olfaction datasets, and scraped community formulas, the full chained pipeline stays physically consistent and accurate on broad notes, while exposing two clear frontiers: exact simultaneous specialist sub-notes (`20.0%`) and predicting genetic smell-blindness on unseen molecules (`97.7%` false positives, meaning when a person is genetically anosmic to a novel chemical and we are not told which receptor they lack, the model still predicts an odor). *(For the LLM-curated lifecycle and crossover suites, test cases are anchored to published perfumery references—TGSC longevity/descriptor monographs and Teixeira et al. mixture anchors—and scored deterministically against expected phase labels and physical bounds rather than graded by an LLM.)*
+
+| Benchmark | Data Provenance | Key Verified Result (Pure ML) |
+| :--- | :--- | :--- |
+| **Top/Heart/Base Lifecycle (`N = 35`)** | LLM-curated synthetic (`15–42 °C`) | Broad All-3 **`91.4%`** (`95.2%` duration ordering) · Top-1 All-3 **`71.4%`** · Exact Fine All-3 `20.0%` (`65.7% / 54.3% / 54.3%` per phase) |
+| **Crossover & Physics Laws (`N = 54`)** | LLM-curated synthetic (TGSC / Teixeira anchors) | Comparative physics laws **`15/15` (100%)** · Pairwise perceptual flip/overlap **`96.0%`** (`56.0%` half-lives in literature range) · Controls **`6/6` (100%)** |
+| **Dynamic Temperature (`N = 35`)** | LLM-curated synthetic + NIST Antoine | **`35/35`** C/Py parity ($\Delta m < 10^{-15}$) · **`27/27`** mass & **`6/6`** crossover curves bounded by cold/hot isotherms · **`68/68` (100%)** Top-1 · NIST $\log_{10} P$ MAE **`0.033`** |
+| **Odor vs. Odorless (`N = 234` + `1,899` CV)** | Published dataset (Mayhew et al., 2022) | Stage 3A 5-fold scaffold CV **ROC-AUC `0.941`** · Stage 1/2-unseen `234`-mol trajectory **ROC-AUC `0.958`** · Odorless TNR **`99.1%`** (`105/106`) · Recall `82.0%` |
+| **Real-World Formulas (`N = 281`)** | Web-scraped (Olfactorian) + PubChem API | **`281/281` (100%)** crash-free · **`0`** OAV explosions · **`0`** collapsed tail phases · Named accords **`87.7%`** Top-1 / **`96.2%`** Broad |
+| **Chemical Pyramid Audit (`N = 423`)** | Web-scraped (Olfactorian) + PubChem API | Blotter $t_{50}$ **`ρ = 0.687`** (`2.7 h → 65.1 h → 272.1 h`) · Skin `ρ = 0.647` (`0.4 → 3.4 → 6.6 h`) · **`0/128`** base notes too fast |
+| **4-Paper VP (`N = 36`) & Scaffold-CV (`3,396`)** | Published papers + OPERA / EPI Suite subset (`605` scaffolds) | 4-Paper VP **`R² = 0.887`** (`ρ = 0.969`, MAE `0.295`) · OPERA-subset Scaffold-CV VP `R² = 0.841` (MAE `0.644`; vs. `0.872` on all `6,618` training VPs) · TGSC `t_OAV<1` **`ρ = 0.978`** |
+| **Public Perception & Mixtures** | GoodScents, DREAM, Snitz 2013, Ravia 2020 | Leffingwell Macro **`0.838`** / Micro **`0.898`** · DREAM pleasantness **`r = 0.566`** · Snitz CV **`r = 0.606`** · Ravia CV **`r = 0.514`** |
+| **Multi-Human Fairness (`55` observers)** | Published panel (Keller et al., 2016) | Personalized `50/50` SMILES coverage **`91.7%`** (`+2.9%` excess over random baseline) · Shared 17-tag `25.1%` (`+5.3%` excess) · Zero-oracle specific anosmia FP **`97.7%`** |
+
+> [!WARNING] Experimental Scope
+> All results above are retrospective against published papers, public datasets, scraped community formulas, and synthetic suites rather than in-house wet-lab GC–MS or human sniffing trials. Inputs are currently single-chemical `SMILES` (natural essential oils/absolutes require chemical decomposition), and 2D fingerprints in Stages 2–3 do not yet separate chiral [enantiomers](https://en.wikipedia.org/wiki/Enantiomer) such as `(R)-` vs. `(S)-carvone`.
+
+---
+
+## 7. User Interface
+
+AuraSense ships in two synchronized frontends sharing the same Python inference backend: **AuraSense Studio** (a native desktop application built with Rust, Axum, SQLite, and Tao/Wry) and a standalone **Web App**.
+
+<ImageCarousel
+  slides={[
+    {
+      image: studioScent1,
+      caption: "1. Scent 1 (neat, ethanol-free 3-material oil blend on Blotter, 25 °C): Limonene (43.5%), Linalool (28.4%), and Coumarin (28.1%) evolving from Citrus (Orange / Mandarin) (0–6 h, Top—longer than an ethanol-diluted spray because no solvent boosts terpene escape) through Floral (Muguet) + Tonka (Sweet Hay) (6–16 h, Heart) to Tonka (Sweet Hay) (16–24 h, Base).",
+    },
+    {
+      image: studioScent2,
+      caption: "2. Scent 2 (14 materials on Skin, 32 °C): Opens with Green Herbal (Tomato, Grassy) (0–20 m, Top, driven by Hexenal 3-Cis and Eucalyptus Globulus, mapped to its primary constituent 1,8-cineole SMILES), shifts to Floral + Green Herbal (20 m–16 h, Heart), and dries down to Balsamic / Amber (16–24 h, Base, driven by Hexyl Salicylate).",
+    },
+    {
+      image: studioScent3,
+      caption: "3. Scent 3 (Industrial / LPG odorant test on Skin, 32 °C): Ethanethiol (70%) and Tetrahydrothiophene (30%) start very strong (0–3 m, Top) and cleanly drop to Faded (Sub-threshold) by 3 m as the ultra-volatile sulfur compounds evaporate. Honest failure mode visible here: while the evaporation and sub-threshold fade physics work accurately, the semantic decoder mislabels these thiols as Nutty (Roasted Coffee / Espresso) because sulfur/thiol motifs overlap with roasted-coffee odorants (e.g., furfuryl thiol) in perfumery training data.",
+    },
+  ]}
+/>
+
+- **Formula Composition Sidebar:** Enter any blend of aroma chemicals (via `SMILES`, built-in lab library search, or JSON import), adjust weight ratios, pick a substrate (`Blotter 25 °C`, `Skin 32 °C`, or `Glass`), and optionally configure a dynamic temperature ramp or multi-keyframe schedule $T(t)$.
+- **Four Interactive Analysis Panels** (configurable as `1×1`, `2 Cols`, `Stacked`, or `2×2` split workspaces):
+  1. **Scent Evolution:** Smooth color-segmented intensity curve across `0–24 h` shaded by consolidated **Top, Heart, and Base** phases, hover breakdowns (conformal set + chemical drivers), and a **`Raw Timeline`** toggle to inspect unmerged per-timestamp predictions.
+  2. **Vapor Occupancy & Autoxidation:** Plots each ingredient's live headspace share alongside the cumulative autoxidation percentage over time.
+  3. **Vapor & Drydown Scrubber:** Interactive timeline scrubber with play/pause playback, live mucosal concentration readouts ($\log_{10} C_{\text{mucus}}$, flux in $\mu\text{g/s}$), and a full drydown table.
+  4. **Semantic Descriptors & Telemetry:** Shows active conformal note sets, multi-descriptor telemetry, and the live **64-D perceptual manifold vector $Z(t)$** inspector.
+- **Workflow & Export:** Includes a persistent SQLite formulation library, batch evaluation suite, observer profile selector, and one-click **PDF / JSON** report export.
+
+---
+
+## 8. References and Reproducibility
+
+### References
+1. **ASTM D3539-87:** *Standard Test Methods for Evaporation Rates of Volatile Liquids by Shell Thin-Film Evaporometer*, Table A4.1.
+2. **Spaska et al. (2024):** *Steady-State Evaporation Fluxes of Organic Liquids*, *ACS Omega*.
+3. **Teixeira, M. A., Rodríguez, O., Gomes, P., Mata, V., & Rodrigues, A. E. (2012):** *Perfume Engineering: Design, Performance & Classification*, Butterworth-Heinemann (Fig. 2.13, Tables 2.2, 3.3–3.5).
+4. **Saiyasombati, P. & Kasting, G. B. (2003):** *Disposition of benzyl alcohol after topical application to human skin in vitro*, *J. Pharm. Sci.*, 92(10), 2128–2139; *Two-stage kinetic analysis of fragrance evaporation and absorption from skin*, *Int. J. Cosmet. Sci.*
+5. **Kasting, G. B. & Miller, M. A. (2006):** *Kinetics of finite dose absorption through skin 2: Volatile compounds*, *J. Pharm. Sci.*, 95(2), 268–280 (Fig. 5 wind & dose curves).
+6. **Deacon et al. (2024):** *Evaluating Evaporation Models for In-Vitro Skin Permeation Testing (Cosmetics Europe IVPT)*, *Pharmaceutical Research*.
+7. **Balk, F. & Ford, R. A. (1999):** *Environmental risk assessment for the polycyclic musks AHTN and HHCB*, *Toxicology Letters*, 111(1–2), 57–79.
+8. **Hoskovec et al. (2005):** *J. Chromatogr. A*; **Almeida et al. (2021):** *Int. J. Cosmet. Sci.* (experimental fragrance vapor pressures).
+9. **Mayhew, E. J. et al. (2022):** *Transport features predict if a molecule is odorous*, *PNAS*, 119(15).
+10. **Keller, A. et al. (2017):** *Predicting human olfactory perception from chemical features of odor molecules*, *Science*, 355(6327), 820–826 (DREAM Olfaction Challenge).
+11. **Mainland, J. D. et al. (2015):** *Human olfactory receptor responses to odorants*, *Scientific Data* (via Pyrfume).
+12. **Snitz, K. et al. (2013):** *Predicting odor perceptual similarity from odor structure*, *PLOS ONE*, 8(9).
+13. **Ravia, A. et al. (2020):** *A measure of smell enables the creation of olfactory metamers*, *Nature*, 588, 118–123.
+14. **Arctander, S. (1960, 1969):** *Perfume and Flavor Materials of Natural Origin* (1960) & *Perfume and Flavor Chemicals (Aroma Chemicals)* (1969); **Abraham, M. H. et al. (2012):** *Quantitative structure–activity relationships for human odor thresholds*, *Chem. Senses*; **Devos et al. (1990)**; **Ohloff, G. (1994)**; **van Gemert (2011)** *Compilations of Odour Threshold Values*.
+15. **Hu, W. et al. (2021):** *OGB-LSC: A Large-Scale Challenge for Machine Learning on Graphs* (`PCQM4Mv2`); **Mansouri, K. et al. (2018):** *OPERA models for predicting physicochemical properties*, *J. Cheminform.*; **Castro, J. B. et al. (2022):** *Pyrfume: A Window to the World's Olfactory Data*.
+16. **Vovk, V., Gammerman, A., & Shafer, G. (2005):** *Algorithmic Learning in a Random World*; **Angelopoulos, A. N. & Bates, S. (2021):** *A Gentle Introduction to Conformal Prediction and Distribution-Free Uncertainty Quantification*.
+17. **Kessy, A., Lewin, A., & Strimmer, K. (2018):** *Optimal Whitening and Decorrelation*, *The American Statistician*; **Stevens, S. S. (1957):** *On the psychophysical law*, *Psychol. Rev.*; **Ridnik et al. (2021):** *Asymmetric Loss for Multi-Label Classification* (*ICCV*); **Wang, T. & Isola, P. (2020):** *Understanding Contrastive Representation Learning through Alignment and Uniformity on the Hypersphere* (*ICML*).
+18. **Bemis, G. W. & Murcko, M. A. (1996):** *The properties of known drugs. 1. Molecular frameworks*, *J. Med. Chem.*, 39(15), 2887–2893; **Rogers, D. & Hahn, M. (2010):** *Extended-Connectivity Fingerprints*, *J. Chem. Inf. Model.*, 50(5), 742–754.
+19. **Bannwarth, C., Ehlert, S., & Grimme, S. (2019):** *GFN2-xTB—An Accurate and Broadly Parametrized Self-Consistent Tight-Binding Quantum Chemical Method*, *J. Chem. Theory Comput.*, 15(3), 1652–1671.
+20. **Fredenslund, A., Jones, R. L., & Prausnitz, J. M. (1975):** *Group-contribution estimation of activity coefficients in nonideal liquid mixtures* (`UNIFAC`), *AIChE J.*, 21(6), 1086–1099; **Jain, N. & Yalkowsky, S. H. (2001):** *Estimation of the aqueous solubility I: Application to organic nonelectrolytes*, *J. Pharm. Sci.*
+21. **Schütt, K., Unke, O., & Gastegger, M. (2021):** *Equivariant message passing for the prediction of tensorial properties and molecular spectra* (`PaiNN`, *ICML*); **Rampášek, L. et al. (2022):** *Recipe for a General, Powerful, Scalable Graph Transformer* (`GraphGPS`, *NeurIPS*); **Hu, W. et al. (2020):** *Strategies for Pre-training Graph Neural Networks* (`GINEConv`, *ICLR*).
+22. **Perez, E. et al. (2018):** *FiLM: Visual Reasoning with a General Conditioning Layer* (*AAAI*); **Lin, T.-Y. et al. (2017):** *Focal Loss for Dense Object Detection* (*ICCV*).
+23. **Keller, A. & Vosshall, L. B. (2016):** *Olfactory perception of chemically diverse molecules*, *BMC Neuroscience*, 17:55 (55-observer dataset); **Database Sources:** [The Good Scents Company (TGSC)](https://www.thegoodscentscompany.com/), [Leffingwell & Associates](https://www.leffingwell.com/), [NIST Chemistry WebBook](https://webbook.nist.gov/chemistry/), [PubChem](https://pubchem.ncbi.nlm.nih.gov/), IFRA, and Olfactorian.
+
+### Reproducibility
+- **Open-Source Repository, Pretrained Weights & Licensing:** Every source file, benchmark script, Dockerfile, and Studio UI component is open-sourced under the **MIT License** at **[github.com/hirenlimbad/aurasense](https://github.com/hirenlimbad/aurasense)**. Pretrained model weights and calibration artifacts (`~737 MB`, MIT License) are hosted on Hugging Face at **[hirenlimbad/aura_sense](https://huggingface.co/hirenlimbad/aura_sense)** and can be downloaded directly inside the AuraSense Studio UI (or via `python download_weights.py`). Third-party and scraped corpora (Arctander, GoodScents, Leffingwell, Olfactorian) are **not** redistributed; only code, scripts, and trained model weights are hosted.
+- **Zero-Lookup Strict Mode:** Every primary benchmark is executed with `use_empirical_refs = False` and `use_empirical_odt_table = False` so zero hardcoded tables can bypass ML predictions.
+- **Deterministic Seeds & Numerical Parity:** Fixed random seeds (`42`, `777` for Stage 1A; `42` for Stage 1B/2/3 splits) and exact C-vs-Python ODE verification (`_ode_fast.so` vs. `escape_ode.py`, max mass diff `9.99e-16 mg`, max flux diff `3.46e-14 µg/s`).
+- **Runtime Environment:** Python `3.12`, PyTorch, PyTorch Geometric, RDKit, scikit-learn, `tblite` (GFN2-xTB), and Rust (`cargo build --release` for AuraSense Studio). All benchmarks run reproducibly on CPU without requiring GPU inference.
